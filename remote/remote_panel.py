@@ -6,9 +6,12 @@ that existing desktop session.  A large STOP CONTROL button is always visible.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import platform
 import queue
+import shutil
 import socket
 import subprocess
 import sys
@@ -16,6 +19,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import urllib.request
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
@@ -105,6 +109,95 @@ def search_text(folder: Path, query: str, max_hits: int = 200) -> str:
     return f"Matches for '{query}' in {folder}: {len(hits)}\n\n" + "\n".join(hits)
 
 
+def hash_file(path: Path) -> str:
+    if not path.is_file():
+        return f"Not a file: {path}"
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return f"{digest.hexdigest()}  {path}"
+
+
+def pretty_json(text: str) -> str:
+    try:
+        return json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+    except Exception as exc:
+        return f"Could not parse JSON: {exc}"
+
+
+def fetch_url(url: str, limit: int = 12_000) -> str:
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "NetherGateRemote/1.0"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read()
+            text = raw.decode("utf-8", errors="replace")
+            head = f"Status: {response.status}\nURL: {response.geturl()}\nBytes: {len(raw)}\n\n"
+            return head + text[:limit] + ("\n\n[truncated]" if len(text) > limit else "")
+    except Exception as exc:
+        return f"Fetch failed: {exc}"
+
+
+def dir_tree(folder: Path, max_depth: int = 3, max_lines: int = 300) -> str:
+    if not folder.is_dir():
+        return f"Not a folder: {folder}"
+    lines: list[str] = []
+
+    def walk(current: Path, depth: int) -> None:
+        if depth > max_depth or len(lines) >= max_lines:
+            return
+        prefix = "  " * (depth - 1)
+        for item in sorted(current.iterdir(), key=lambda p: p.name.lower()):
+            if len(lines) >= max_lines:
+                return
+            branch = "\\" if depth else ""
+            suffix = "/" if item.is_dir() else ""
+            lines.append(f"{prefix}{branch}{item.name}{suffix}")
+            if item.is_dir():
+                walk(item, depth + 1)
+
+    lines.append(str(folder))
+    walk(folder, 1)
+    return "\n".join(lines)
+
+
+def copy_path(source: Path, destination: Path) -> str:
+    if source.is_dir():
+        shutil.copytree(source, destination, dirs_exist_ok=True)
+    else:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    return f"Copied: {source} -> {destination}"
+
+
+def move_path(source: Path, destination: Path) -> str:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(source), str(destination))
+    return f"Moved: {source} -> {destination}"
+
+
+def delete_path(path: Path) -> str:
+    target = path.resolve()
+    home = Path.home().resolve()
+    if target == home or target.parent == target:
+        raise RuntimeError("Refusing to delete a home or root folder.")
+    critical = {r"c:\windows", r"c:\program files", r"c:\program files (x86)"}
+    if str(target).lower() in critical:
+        raise RuntimeError("Refusing to delete a critical system folder.")
+    if target.is_dir():
+        shutil.rmtree(target)
+    elif target.exists():
+        target.unlink()
+    else:
+        return f"Nothing to delete: {path}"
+    return f"Deleted: {target}"
+
+
+def env_vars() -> str:
+    keys = sorted(os.environ)
+    return "\n".join(f"{key}={os.environ[key]}" for key in keys)
+
+
 def execute_command(command: str, cwd: Path | None, stop_event: threading.Event,
                     timeout: float = 120.0) -> str:
     """Run one operator command, stoppable from the panel."""
@@ -151,8 +244,8 @@ class RemotePanel(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("NetherGate Remote Panel")
-        self.geometry("1000x680")
-        self.minsize(860, 560)
+        self.geometry("1060x780")
+        self.minsize(900, 620)
         self.configure(bg="#11151f")
 
         self.stop_event = threading.Event()
@@ -195,6 +288,10 @@ class RemotePanel(tk.Tk):
             ("System info", self._system_info),
             ("Refresh files", self._refresh_files),
             ("Search text", self._search),
+            ("Directory tree", self._tree),
+            ("Fetch URL", self._fetch_url),
+            ("IP config", self._ipconfig),
+            ("Netstat", self._netstat),
             ("Screenshot", self._screenshot),
             ("Process list", self._processes),
         ):
@@ -222,16 +319,27 @@ class RemotePanel(tk.Tk):
         self.folder_entry.pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="…", width=3, command=self._browse).pack(side="left", padx=(4, 0))
 
-        self.file_list = tk.Listbox(left, height=18, bg="#171c28", fg="#dce6fa",
+        self.file_list = tk.Listbox(left, height=12, bg="#171c28", fg="#dce6fa",
                                     selectbackground="#3559a8", relief="flat")
         self.file_list.pack(fill="both", expand=True, pady=6)
 
         buttons = [
             ("System info", self._system_info),
             ("Refresh files", self._refresh_files),
+            ("Directory tree", self._tree),
             ("Preview file", self._preview),
+            ("Hash selected", self._hash_selected),
+            ("Copy file…", self._copy_file),
+            ("Move file…", self._move_file),
+            ("Delete selected", self._delete_selected),
             ("Save output…", self._save_output),
             ("Search text…", self._search),
+            ("Fetch URL…", self._fetch_url),
+            ("Pretty JSON", self._pretty_json),
+            ("IP config", self._ipconfig),
+            ("Netstat", self._netstat),
+            ("Services", self._services),
+            ("Env vars", self._env),
             ("Screenshot…", self._screenshot),
             ("Process list", self._processes),
             ("Open selected", self._open_selected),
@@ -249,6 +357,25 @@ class RemotePanel(tk.Tk):
             font=("Consolas", 10), relief="flat", wrap="word",
         )
         self.output.pack(fill="both", expand=True, pady=6)
+
+        preset_row = ttk.Frame(right)
+        preset_row.pack(fill="x", pady=(2, 4))
+        ttk.Label(preset_row, text="Preset:").pack(side="left")
+        self.preset_var = tk.StringVar()
+        self.preset_box = ttk.Combobox(
+            preset_row, textvariable=self.preset_var, width=24, state="readonly",
+            values=[
+                "echo hello",
+                "dir",
+                "ipconfig",
+                "ping -n 2 8.8.8.8",
+                "netstat -ano",
+                "tasklist",
+                "python --version",
+            ],
+        )
+        self.preset_box.pack(side="left")
+        self.preset_box.bind("<<ComboboxSelected>>", self._apply_preset)
 
         cmd_row = ttk.Frame(right)
         cmd_row.pack(fill="x")
@@ -311,6 +438,56 @@ class RemotePanel(tk.Tk):
                 self.file_list.insert("end", item.name)
         self.status_var.set(f"Folder: {folder}")
 
+    def _tree(self) -> None:
+        self._log(dir_tree(self._workspace()))
+        self.status_var.set("Directory tree ready.")
+
+    def _hash_selected(self) -> None:
+        path = self._selected_path()
+        if path is None:
+            messagebox.showinfo("NetherGate Remote", "Select a file first.", parent=self)
+            return
+        self._log(hash_file(path))
+
+    def _copy_file(self) -> None:
+        source = self._selected_path()
+        if source is None:
+            messagebox.showinfo("NetherGate Remote", "Select a file first.", parent=self)
+            return
+        target = filedialog.asksaveasfilename(title="Copy to")
+        if target:
+            try:
+                self._log(copy_path(source, Path(target)))
+            except Exception as exc:
+                self._log(f"Copy failed: {exc}")
+
+    def _move_file(self) -> None:
+        source = self._selected_path()
+        if source is None:
+            messagebox.showinfo("NetherGate Remote", "Select a file first.", parent=self)
+            return
+        target = filedialog.asksaveasfilename(title="Move to")
+        if target:
+            try:
+                self._log(move_path(source, Path(target)))
+                self._refresh_files()
+            except Exception as exc:
+                self._log(f"Move failed: {exc}")
+
+    def _delete_selected(self) -> None:
+        path = self._selected_path()
+        if path is None:
+            messagebox.showinfo("NetherGate Remote", "Select a file first.", parent=self)
+            return
+        if not messagebox.askyesno("NetherGate Remote",
+                                   f"Delete this?\n{path}", parent=self):
+            return
+        try:
+            self._log(delete_path(path))
+            self._refresh_files()
+        except Exception as exc:
+            self._log(f"Delete failed: {exc}")
+
     def _preview(self) -> None:
         path = self._selected_path()
         if path is None:
@@ -326,6 +503,34 @@ class RemotePanel(tk.Tk):
         )
         if target:
             self._log(write_text(Path(target), self.output.get("1.0", "end")))
+
+    def _fetch_url(self) -> None:
+        url = simpledialog.askstring("Fetch URL", "http(s) URL:", parent=self)
+        if url:
+            self._log(fetch_url(url))
+            self.status_var.set("Fetch finished.")
+
+    def _pretty_json(self) -> None:
+        text = self.output.get("sel.first", "sel.last") if self.output.tag_ranges("sel") \
+            else self.output.get("1.0", "end")
+        self._log(pretty_json(text.strip()))
+        self.status_var.set("JSON formatted.")
+
+    def _ipconfig(self) -> None:
+        self._dispatch_command("ipconfig /all")
+
+    def _netstat(self) -> None:
+        self._dispatch_command("netstat -ano")
+
+    def _services(self) -> None:
+        self._dispatch_command("sc query type= service state= all")
+
+    def _env(self) -> None:
+        self._log(env_vars())
+        self.status_var.set("Environment variables ready.")
+
+    def _apply_preset(self, _event=None) -> None:
+        self.command_var.set(self.preset_var.get())
 
     def _search(self) -> None:
         query = simpledialog.askstring("Search text", "Text to find:", parent=self)
@@ -410,6 +615,13 @@ def selftest() -> int:
         write_text(target, "remote panel selftest")
         assert read_text(target).strip() == "remote panel selftest"
         assert str(target) in search_text(root, "selftest")
+        assert len(hash_file(target).split()[0]) == 64
+        assert '"a": 1' in pretty_json('{"a":1}')
+        assert "note.txt" in dir_tree(root)
+        copied = root / "copy.txt"
+        copy_path(target, copied)
+        assert copied.is_file()
+        assert "USERNAME" in env_vars()
         result = execute_command("echo remote-ok", root, threading.Event(), timeout=10)
         assert "remote-ok" in result and "[exit=0]" in result
         shot = root / "shot.png"
